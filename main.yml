@@ -1,15 +1,30 @@
 ---
 - name: Install FileMaker Server on Linux
   hosts: all
-  become: yes
+  become: true
   vars_files:
       - defaults/main.yml
       - vars/fms_vars.yml
-      - vars/smb_shares.yml
 
   tasks:
+      - name: Load optional SMB share settings
+        ansible.builtin.include_vars: "{{ item }}"
+        with_first_found:
+            - files:
+                  - vars/smb_shares.yml
+              skip: true
+
       - name: Install FileMaker Server on Linux
         ansible.builtin.include_tasks: tasks/install_filemaker_server.yml
 
+      - name: SSL certificate (Let's Encrypt via Cloudflare DNS)
+        ansible.builtin.include_tasks: tasks/ssl_certificate.yml
+        when: fms_ssl_enabled | bool
+
+      - name: Install OttoFMS
+        ansible.builtin.include_tasks: tasks/ottofms.yml
+        when: ottofms_enabled | bool
+
       - name: Mount SMB Shares
         ansible.builtin.include_tasks: tasks/mount_smb_shares.yml
+        when: smb_mounts | length > 0

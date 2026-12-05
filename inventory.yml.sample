@@ -1,0 +1,6 @@
+# Copy to inventory.yml (ignored by git) and edit.
+all:
+  hosts:
+    fms_new:
+      ansible_host: your-new-fms-host.example.com
+      ansible_user: your_admin_user

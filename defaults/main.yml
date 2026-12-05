@@ -1,6 +1,37 @@
+# defaults/main.yml
+# Override any of these in vars/fms_vars.yml.
+
+# Working directory on the target where the installer is copied and unpacked.
+dest_dir: "/opt/fms-installer"
+
+# Ubuntu releases FileMaker Server 26 supports (amd64 and arm64).
+fms_supported_ubuntu_versions:
+    - "22.04"
+    - "24.04"
+
+# Remove the unpacked installer, Assisted Install file and license from
+# dest_dir after a successful install. (Admin Console password and license live there.)
+fms_cleanup_installer: true
+
+# Seconds to wait for FileMaker Server to start accepting connections on port 5003.
+fms_startup_timeout: 300
+
+# Extra apt packages to install before FileMaker Server (e.g. a JDK for WebDirect).
+fms_extra_packages: []
+
+# Assisted Install defaults. Each key becomes a line in "Assisted Install.txt"
+# with underscores turned into spaces (Admin_Console_PIN -> "Admin Console PIN").
+# Keys and order match the "Assisted Install.txt" template shipped in the
+# FileMaker Server 26.0.3 Ubuntu installer zip.
 assisted_install_defaults:
+    Security_Check: 1
     License_Accepted: 1
+    # 0 = primary machine, 4 = command line tools only (26.0.1+)
     Deployment_Options: 0
+    # 0 = run as the default fmserver user
+    FileMaker_Server_User: 0
+    # 0 = fresh configuration, 1 = keep the existing configuration (upgrades)
+    Load_Previous_Configuration: 0
     Admin_Console_User: "serveradmin"
     Admin_Console_Password: "changeMeToSomethingSecure"
     Admin_Console_PIN: "1111"
@@ -9,5 +40,37 @@ assisted_install_defaults:
     Remove_Desktop_Shortcut: 0
     Remove_Sample_Database: 1
     Use_HTTPS_Tunneling: 0
+    Accessible_Keyboard_Navigation: 0
+    Hide_Accessible_Keyboard_Navigation: 0
     Swap_File_Size: "1G"
     Swappiness: 10
+    # 0 = installer manages UFW with its own rules, 1 = keep existing firewall rules
+    Preserve_Firewall: 0
+
+# Admin Console credentials used by fmsadmin (cert import). Taken from the
+# Assisted Install settings unless overridden.
+fms_admin_user: "{{ fms_assisted_install.Admin_Console_User }}"
+fms_admin_password: "{{ fms_assisted_install.Admin_Console_Password }}"
+
+# --- SSL certificate: Let's Encrypt via Cloudflare DNS-01 (opt-in) ---
+fms_ssl_enabled: false
+fms_ssl_domain: ""                 # e.g. fms.example.com (must be in a Cloudflare zone)
+fms_ssl_domain_aliases: []         # extra SANs
+fms_ssl_email: ""                  # Let's Encrypt account / expiry notices
+# cloudflare_api_token: ""         # Cloudflare API token with Zone:DNS:Edit on the zone. Vault it.
+fms_ssl_key_type: "ecdsa"          # ecdsa or rsa (FMS accepts both)
+fms_ssl_propagation_seconds: 30
+fms_ssl_staging: false             # true = Let's Encrypt staging (untrusted test certs)
+fms_ssl_restart: true              # restart FMS after import so the cert is used
+fms_ssl_restart_gracetime: 90      # seconds before connected clients are disconnected
+fms_ssl_verify_renewal: true       # run `certbot renew --dry-run` at the end
+fms_ssl_stage_dir: "/opt/FileMaker/FileMaker Server/CStore/LetsEncryptImport"
+
+# --- OttoFMS (opt-in) ---
+ottofms_enabled: false
+ottofms_channel: "stable"          # stable, beta or test
+ottofms_version: ""                # pin e.g. "4.19.1"; empty = repo version
+ottofms_state: "present"           # "latest" upgrades OttoFMS on every run
+
+# SMB mounts are optional; populate via vars/smb_shares.yml.
+smb_mounts: []

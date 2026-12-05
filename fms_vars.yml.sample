@@ -1,8 +1,33 @@
+# Copy to vars/fms_vars.yml and edit.
+# Keep secrets out of plain text: `ansible-vault encrypt vars/fms_vars.yml`
+# (then run the playbook with --ask-vault-pass).
+
+# Installer zip downloaded from your Claris ESD page, placed in files/.
+# Use the build that matches the target Ubuntu release (Ubuntu22 vs Ubuntu24).
+src_file: "fms_26.0.3.309_Ubuntu24_amd64.zip"
+
+# Optional: the .deb inside the zip. Leave commented out to auto-detect.
+# deb_package: "filemaker-server-26.0.3.309-amd64.deb"
+
+# FileMaker 26 license certificate, placed in files/.
+fm_cert: "LicenseCert.fmcert"
+
+# Overrides merged on top of assisted_install_defaults in defaults/main.yml.
+# Keys become "Assisted Install.txt" lines with underscores -> spaces.
 assisted_install:
   Admin_Console_User: "serveradmin"
   Admin_Console_Password: "serveradminpassword"
   Admin_Console_PIN: "1234"
-  Swap_File_Size: "2G" #1G, 2G, 4G
-src_file: "fms_21.1.5.500_Ubuntu22_amd64.zip"
-deb_package: "filemaker-server-21.1.5.500-amd64.deb"
-fm_cert: "LicenseCert.fmcert"
+  Swap_File_Size: "2G" # 1G, 2G, 4G
+
+# --- SSL: Let's Encrypt via Cloudflare DNS ---
+fms_ssl_enabled: true
+fms_ssl_domain: "fms.example.com"
+fms_ssl_email: "it@example.com"
+# Cloudflare > My Profile > API Tokens > "Edit zone DNS" template, scoped to the zone.
+cloudflare_api_token: "your-cloudflare-api-token"
+# fms_ssl_staging: true          # use for the first test run to avoid rate limits
+
+# --- OttoFMS ---
+ottofms_enabled: true
+# ottofms_version: "4.19.1"      # pin; omit for the repo's current stable

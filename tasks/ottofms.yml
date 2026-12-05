@@ -1,0 +1,54 @@
+# tasks/ottofms.yml
+# Installs OttoFMS from the official Ottomatic APT repository.
+# Must run after FileMaker Server is installed (OttoFMS runs as fmserver:fmsadmin).
+
+- name: Install prerequisites for managing deb822 repositories
+  ansible.builtin.apt:
+      name: python3-debian
+      state: present
+
+- name: Remove the source list created by Otto's install-linux.sh, if present
+  ansible.builtin.file:
+      path: /etc/apt/sources.list.d/ottofms.list   # avoids a conflicting Signed-By
+      state: absent
+
+- name: Add the OttoFMS APT repository
+  ansible.builtin.deb822_repository:
+      name: ottofms
+      types: deb
+      uris: https://downloads.ottomatic.cloud/ottofms/apt
+      suites: "{{ ottofms_channel }}"
+      components: main
+      architectures: "{{ 'arm64' if ansible_facts['architecture'] == 'aarch64' else 'amd64' }}"
+      signed_by: https://downloads.ottomatic.cloud/ottofms/apt/gpg-key.gpg
+
+- name: Install OttoFMS
+  ansible.builtin.apt:
+      name: "ottofms-app{{ ('=' ~ ottofms_version) if ottofms_version | length > 0 else '' }}"
+      state: "{{ 'present' if ottofms_version | length > 0 else ottofms_state }}"
+      update_cache: true
+      allow_downgrade: "{{ ottofms_version | length > 0 }}"
+
+- name: Ensure the OttoFMS service is enabled and running
+  ansible.builtin.systemd_service:
+      name: ottofms-proofgeist-com
+      state: started
+      enabled: true
+
+- name: Wait for OttoFMS to listen locally (port 3061)
+  ansible.builtin.wait_for:
+      host: 127.0.0.1
+      port: 3061
+      timeout: 120
+
+- name: Read installed OttoFMS version
+  ansible.builtin.command: dpkg-query -W -f=${Version} ottofms-app
+  register: ottofms_installed_version
+  changed_when: false
+
+- name: Report OttoFMS
+  ansible.builtin.debug:
+      msg: >-
+          OttoFMS {{ ottofms_installed_version.stdout }} is running.
+          Open https://{{ fms_ssl_domain if fms_ssl_domain | length > 0 else ansible_facts['fqdn'] }}/otto/
+          and sign in with the FileMaker Server Admin Console account.

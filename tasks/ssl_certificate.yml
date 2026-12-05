@@ -1,0 +1,134 @@
+# tasks/ssl_certificate.yml
+# Let's Encrypt certificate via Cloudflare DNS-01, imported into FileMaker Server.
+# Certbot keeps its state in the standard /etc/letsencrypt so the packaged
+# certbot.timer renews it; the deploy hook re-imports into FMS on every renewal.
+
+- name: Check SSL settings
+  ansible.builtin.assert:
+      that:
+          - fms_ssl_domain | length > 0
+          - fms_ssl_email | length > 0
+          - cloudflare_api_token | default('') | length > 0
+      fail_msg: "Set fms_ssl_domain, fms_ssl_email and cloudflare_api_token (vault it) in vars/fms_vars.yml"
+      quiet: true
+
+- name: Install Certbot with the Cloudflare DNS plugin
+  ansible.builtin.apt:
+      name:
+          - certbot
+          - python3-certbot-dns-cloudflare
+          - openssl
+      state: present
+      update_cache: true
+
+- name: Write Cloudflare API credentials
+  ansible.builtin.copy:
+      dest: /etc/letsencrypt/cloudflare.ini
+      content: |
+          dns_cloudflare_api_token = {{ cloudflare_api_token }}
+      owner: root
+      group: root
+      mode: "0600"
+  no_log: true
+
+- name: Write FileMaker Server credentials for the certificate hook
+  ansible.builtin.copy:
+      dest: /etc/fms-cert-hook.conf
+      content: |
+          FMS_ADMIN_USER={{ fms_admin_user | quote }}
+          FMS_ADMIN_PASS={{ fms_admin_password | quote }}
+          FMS_RESTART={{ '1' if fms_ssl_restart | bool else '0' }}
+          FMS_GRACETIME={{ fms_ssl_restart_gracetime | int }}
+      owner: root
+      group: root
+      mode: "0600"
+  no_log: true
+
+- name: Install the FileMaker Server certificate import hook
+  ansible.builtin.template:
+      src: templates/fms-import-cert.sh.j2
+      dest: /usr/local/sbin/fms-import-cert.sh
+      owner: root
+      group: root
+      mode: "0750"
+
+- name: Check for an existing certificate from the other Let's Encrypt environment
+  ansible.builtin.command:
+      argv: [grep, -q, acme-staging, "/etc/letsencrypt/renewal/{{ fms_ssl_domain }}.conf"]
+  register: fms_ssl_existing_staging
+  changed_when: false
+  failed_when: fms_ssl_existing_staging.rc > 1   # rc 2 = no renewal file yet
+
+- name: Remove the existing certificate so it is reissued from the right environment
+  ansible.builtin.command:
+      argv: [certbot, delete, --non-interactive, --cert-name, "{{ fms_ssl_domain }}"]
+  when: >-
+      (fms_ssl_existing_staging.rc == 0 and not fms_ssl_staging | bool)
+      or (fms_ssl_existing_staging.rc == 1 and fms_ssl_staging | bool)
+
+- name: Request the certificate from Let's Encrypt (DNS-01 via Cloudflare)
+  ansible.builtin.command:
+      argv: >-
+          {{
+            ['certbot', 'certonly', '--non-interactive', '--agree-tos',
+             '--email', fms_ssl_email,
+             '--dns-cloudflare',
+             '--dns-cloudflare-credentials', '/etc/letsencrypt/cloudflare.ini',
+             '--dns-cloudflare-propagation-seconds', fms_ssl_propagation_seconds | string,
+             '--key-type', fms_ssl_key_type,
+             '--cert-name', fms_ssl_domain,
+             '--deploy-hook', '/usr/local/sbin/fms-import-cert.sh']
+            + (['-d'] | product([fms_ssl_domain] + fms_ssl_domain_aliases) | flatten)
+            + (['--test-cert'] if fms_ssl_staging | bool else [])
+          }}
+      creates: "/etc/letsencrypt/renewal/{{ fms_ssl_domain }}.conf"
+
+- name: Read fingerprint of the current Let's Encrypt certificate
+  ansible.builtin.command:
+      argv: [openssl, x509, -noout, -fingerprint, -sha256, -in, "/etc/letsencrypt/live/{{ fms_ssl_domain }}/cert.pem"]
+  register: fms_le_fingerprint
+  changed_when: false
+
+- name: Read fingerprint of the certificate last imported into FileMaker Server
+  ansible.builtin.slurp:
+      src: /var/lib/fms-cert-hook/imported.sha256
+  register: fms_imported_fingerprint
+  failed_when: false
+
+- name: Import the certificate into FileMaker Server if it isn't already
+  ansible.builtin.command: /usr/local/sbin/fms-import-cert.sh
+  environment:
+      FMS_HOOK_FORCE: "1"
+  when:
+      - not fms_ssl_staging | bool
+      - >-
+        fms_imported_fingerprint.content is not defined
+        or (fms_imported_fingerprint.content | b64decode | trim) != (fms_le_fingerprint.stdout | trim)
+
+- name: Wait for FileMaker Server to come back after the restart
+  ansible.builtin.wait_for:
+      port: 5003
+      delay: 10
+      timeout: "{{ fms_startup_timeout + fms_ssl_restart_gracetime | int }}"
+  when:
+      - fms_ssl_restart | bool
+      - not fms_ssl_staging | bool
+
+- name: Note that staging certificates are not imported
+  ansible.builtin.debug:
+      msg: >-
+          Staging certificate issued, so Cloudflare DNS and Certbot work. FileMaker Server
+          only accepts certificates from CAs it trusts, so it was not imported. Set
+          fms_ssl_staging: false and rerun to get and import a real certificate.
+  when: fms_ssl_staging | bool
+
+- name: Ensure the Certbot renewal timer is enabled
+  ansible.builtin.systemd_service:
+      name: certbot.timer
+      state: started
+      enabled: true
+
+- name: Verify renewal works end to end (dry run)
+  ansible.builtin.command: certbot renew --dry-run --cert-name {{ fms_ssl_domain }} --no-random-sleep-on-renew
+  changed_when: false
+  when: fms_ssl_verify_renewal | bool

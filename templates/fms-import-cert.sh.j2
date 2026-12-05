@@ -1,0 +1,64 @@
+#!/bin/bash
+# Managed by Ansible - changes will be overwritten.
+# Certbot deploy hook: imports the Let's Encrypt certificate for
+# {{ fms_ssl_domain }} into FileMaker Server and restarts it so the cert is used.
+set -euo pipefail
+
+DOMAIN="{{ fms_ssl_domain }}"
+LIVE="/etc/letsencrypt/live/${DOMAIN}"
+STAGE="{{ fms_ssl_stage_dir }}"
+STATE_DIR="/var/lib/fms-cert-hook"
+
+# shellcheck source=/dev/null
+source /etc/fms-cert-hook.conf   # FMS_ADMIN_USER, FMS_ADMIN_PASS, FMS_RESTART, FMS_GRACETIME
+
+# Certbot sets RENEWED_LINEAGE; only act on this server's certificate.
+if [[ -z "${FMS_HOOK_FORCE:-}" && -n "${RENEWED_LINEAGE:-}" && "${RENEWED_LINEAGE}" != "${LIVE}" ]]; then
+    exit 0
+fi
+
+log() { logger -t fms-cert-hook "$*"; echo "$*"; }
+
+# FileMaker Server rejects certificates that don't chain to a CA in its own
+# trust store (error 20408), e.g. Let's Encrypt staging certs. Check first.
+FMS_ROOTS="/opt/FileMaker/FileMaker Server/CStore/certifiedroot.pem"
+if [[ -f "$FMS_ROOTS" ]] && ! openssl verify -CAfile "$FMS_ROOTS" -untrusted "$LIVE/chain.pem" "$LIVE/cert.pem" >/dev/null 2>&1; then
+    log "ERROR: ${DOMAIN} certificate does not chain to a CA FileMaker Server trusts (staging certificate?). Not importing."
+    exit 1
+fi
+
+# fmsadmin needs the fmsadmin group to be able to read the cert and key,
+# and /etc/letsencrypt is root-only, so stage copies (fmserver is in fmsadmin).
+install -d -m 0750 -o root -g fmsadmin "$STAGE"
+trap 'rm -f "$STAGE/privkey.pem"' EXIT
+install -m 0640 -o root -g fmsadmin "$LIVE/cert.pem"    "$STAGE/cert.pem"
+install -m 0640 -o root -g fmsadmin "$LIVE/chain.pem"   "$STAGE/chain.pem"
+install -m 0640 -o root -g fmsadmin "$LIVE/privkey.pem" "$STAGE/privkey.pem"
+
+# Run fmsadmin as fmserver, not root. As root, fmsadmin copies the files to
+# /tmp/<uuid>/ owned root:root, the server (running as fmserver) can't read
+# them, the import fails with error 20408, and the key copies stay in /tmp.
+fms() { (cd / && runuser -u fmserver -- fmsadmin "$@" -u "$FMS_ADMIN_USER" -p "$FMS_ADMIN_PASS"); }
+
+log "Importing certificate for ${DOMAIN} into FileMaker Server"
+fms certificate import "$STAGE/cert.pem" \
+    --keyfile "$STAGE/privkey.pem" \
+    --intermediateCA "$STAGE/chain.pem" \
+    -y
+
+if [[ "${FMS_RESTART}" == "1" ]]; then
+    # FMS asks for a restart of the FileMaker Server *service* to apply a new cert.
+    # Stop the Database Server first so clients get a warning and files close cleanly.
+    log "Stopping FileMaker Database Server (grace time ${FMS_GRACETIME}s)"
+    fms stop server -y -t "$FMS_GRACETIME" \
+        -m "The server is restarting to install a renewed security certificate." \
+        || log "Database Server stop returned non-zero; restarting the service anyway"
+    log "Restarting the FileMaker Server service (fmshelper)"
+    systemctl restart fmshelper
+else
+    log "Certificate imported; restart the FileMaker Server service (systemctl restart fmshelper) to use it"
+fi
+
+install -d -m 0755 "$STATE_DIR"
+openssl x509 -noout -fingerprint -sha256 -in "$LIVE/cert.pem" > "$STATE_DIR/imported.sha256"
+log "Done: $(cat "$STATE_DIR/imported.sha256")"

@@ -1,15 +1,52 @@
 # tasks/install_filemaker_server.yml
+# Works for a fresh install and for an in-place upgrade (FMS 26 full installer
+# upgrades an existing installation when a newer .deb is supplied).
 
-- set_fact:
-      assisted_install: >-
+- name: Check whether FileMaker Server is already installed
+  ansible.builtin.command: dpkg-query -W -f=${Version} filemaker-server
+  register: fms_existing
+  changed_when: false
+  failed_when: false
+
+- name: Merge Assisted Install settings (defaults + vars/fms_vars.yml)
+  # On an upgrade, keep the existing server configuration unless told otherwise.
+  ansible.builtin.set_fact:
+      fms_assisted_install: >-
           {{
             assisted_install_defaults
+            | combine({'Load_Previous_Configuration': 1} if fms_existing.rc == 0 else {})
+            | combine(assisted_install | default({}), recursive=True)
             | combine(assisted_install_overrides | default({}), recursive=True)
           }}
+  no_log: true
+
+- name: Check the target OS is supported by FileMaker Server
+  ansible.builtin.assert:
+      that:
+          - ansible_facts['distribution'] == 'Ubuntu'
+          - ansible_facts['distribution_version'] in fms_supported_ubuntu_versions
+          - ansible_facts['architecture'] in ['x86_64', 'aarch64']
+      fail_msg: >-
+          {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}
+          ({{ ansible_facts['architecture'] }}) is not supported. Supported Ubuntu:
+          {{ fms_supported_ubuntu_versions | join(', ') }} on amd64/arm64.
+      quiet: true
+
+- name: Check the installer and license exist on the control node
+  ansible.builtin.assert:
+      that:
+          - lookup('ansible.builtin.fileglob', playbook_dir ~ '/files/' ~ src_file) | length > 0
+          - lookup('ansible.builtin.fileglob', playbook_dir ~ '/files/' ~ fm_cert) | length > 0
+      fail_msg: "Place {{ src_file }} and {{ fm_cert }} in {{ playbook_dir }}/files/"
+      quiet: true
 
 - name: Ensure necessary packages are installed
   ansible.builtin.apt:
-      name:
+      name: "{{ base_packages + (['libxt6'] if ansible_facts['distribution_version'] == '22.04' else []) + fms_extra_packages }}"
+      state: present
+      update_cache: true
+  vars:
+      base_packages:
           - unzip
           - wget
           - git
@@ -17,74 +54,125 @@
           - btop
           - cifs-utils
 
-      state: present
-      update_cache: yes
-
 - name: Ensure destination directory exists
-  file:
+  ansible.builtin.file:
       path: "{{ dest_dir }}"
       state: directory
-      mode: "0755"
+      owner: root
+      group: root
+      mode: "0700"
 
 - name: Copy FileMaker Server zip file to remote server
-  copy:
+  ansible.builtin.copy:
       src: "files/{{ src_file }}"
       dest: "{{ dest_dir }}/{{ src_file }}"
-      mode: "0644"
+      mode: "0600"
 
 - name: Unzip the FileMaker Server installation file
-  unarchive:
+  ansible.builtin.unarchive:
       src: "{{ dest_dir }}/{{ src_file }}"
       dest: "{{ dest_dir }}"
-      remote_src: yes
+      remote_src: true
 
-- name: Ensure the .deb file is executable
-  file:
-      path: "{{ dest_dir }}/{{ deb_package }}"
-      mode: "0755"
-      state: file
-  register: executable_status
+- name: Locate the FileMaker Server .deb package
+  ansible.builtin.find:
+      paths: "{{ dest_dir }}"
+      patterns: "{{ deb_package | default('filemaker-server-*.deb') }}"
+      recurse: true
+  register: fms_deb_search
+
+- name: Fail if the .deb package was not found (or is ambiguous)
+  ansible.builtin.assert:
+      that:
+          - fms_deb_search.files | length == 1
+      fail_msg: >-
+          Expected exactly one FileMaker Server .deb in {{ dest_dir }}, found
+          {{ fms_deb_search.files | map(attribute='path') | list }}.
+          Set deb_package in vars/fms_vars.yml or clean {{ dest_dir }}.
+      quiet: true
+
+- name: Record the .deb path
+  ansible.builtin.set_fact:
+      fms_deb_path: "{{ fms_deb_search.files[0].path }}"
 
 - name: Copy Assisted Install.txt to remote server
-  template:
+  ansible.builtin.template:
       src: "templates/Assisted_Install.txt.j2"
       dest: "{{ dest_dir }}/Assisted Install.txt"
-      mode: "0755"
-      force: yes
+      owner: root
+      group: root
+      mode: "0600"
+  no_log: true
 
-- name: Copy Filemaker License to remote server
-  copy:
-      src: "{{ fm_cert }}"
+- name: Copy FileMaker license certificate to remote server
+  ansible.builtin.copy:
+      src: "files/{{ fm_cert }}"
       dest: "{{ dest_dir }}/LicenseCert.fmcert"
-      mode: "0755"
-      force: yes
+      owner: root
+      group: root
+      mode: "0600"
 
-- name: Install the .deb package with Assisted Install
-  apt:
-      deb: "{{ dest_dir }}/{{ deb_package }}"
+- name: Install or upgrade FileMaker Server with Assisted Install
+  ansible.builtin.apt:
+      deb: "{{ fms_deb_path }}"
       state: present
   environment:
       FM_ASSISTED_INSTALL: "{{ dest_dir }}/Assisted Install.txt"
   register: install_output
 
-- name: Debug installation output
-  debug:
-      var: install_output.stdout
+- name: Show installer output
+  ansible.builtin.debug:
+      var: install_output.stdout_lines
+  when: install_output is changed
 
-- name: Verify FileMaker Server installation
-  command: systemctl status fmshelper
-  register: fms_status
-  ignore_errors: true
+- name: Ensure fmshelper is enabled and running
+  ansible.builtin.systemd_service:
+      name: fmshelper
+      state: started
+      enabled: true
 
-- name: Ensure FileMaker Server is installed and running
-  assert:
-      that:
-          - "fms_status.rc == 0"
-      fail_msg: "FileMaker Server installation failed or the service is not running."
-      success_msg: "FileMaker Server installed successfully and the service is running."
+- name: Wait for FileMaker Server to accept connections (port 5003)
+  ansible.builtin.wait_for:
+      port: 5003
+      timeout: "{{ fms_startup_timeout }}"
+
+- name: Read installed FileMaker Server version
+  ansible.builtin.command: dpkg-query -W -f=${Version} filemaker-server
+  register: fms_version
+  changed_when: false
+
+- name: Report installed version
+  ansible.builtin.debug:
+      msg: "FileMaker Server {{ fms_version.stdout }} is installed and running."
+
+- name: Keep unattended-upgrades from updating nginx under FileMaker Server
+  # An automatic nginx upgrade restarts FMS's nginx outside FMS's control; it then
+  # blocks reading the key passphrase pipe (CStore/.passphrase), times out, and the
+  # Admin Console / WebDirect / Data API go down until `fmsadmin restart httpserver`.
+  # Update nginx deliberately instead, then run `fmsadmin restart httpserver`.
+  ansible.builtin.copy:
+      dest: /etc/apt/apt.conf.d/51filemaker-unattended-upgrades
+      content: |
+          // Managed by Ansible: FileMaker Server must restart its own nginx.
+          Unattended-Upgrade::Package-Blacklist {
+              "^nginx$";
+              "^nginx-common$";
+              "^nginx-core$";
+              "^libnginx-mod-";
+          };
+      owner: root
+      group: root
+      mode: "0644"
 
 - name: Add user to fmsadmin group
-  user:
+  ansible.builtin.user:
       name: "{{ ansible_user }}"
       groups: fmsadmin
-      append: yes
+      append: true
+  when: ansible_user is defined and ansible_user != 'root'
+
+- name: Remove installer files, Assisted Install file and license copy
+  ansible.builtin.file:
+      path: "{{ dest_dir }}"
+      state: absent
+  when: fms_cleanup_installer | bool
